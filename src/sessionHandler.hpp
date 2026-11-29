@@ -23,7 +23,7 @@ public:
     virtual ~sessionHandler();
     unsigned int retrieveAllEDSession(int client_id, std::string edname, long client_ip, std::vector<edSession *> *edsessions);
     edSession *createEDSession(int client_id, std::string edname, long client_ip);
-    bool deleteEDSession(int sessionuid);
+    bool deleteEDSession(int sessionuid, int client_id); // deleted only by the client that owns it
     bool deleteAllEDSessions(int client_id);
     void start();
     void stop();

@@ -492,1470 +492,1422 @@ void nodeConfigurator::loadParamsString(string value, unsigned int idx, unsigned
     std::cout << std::endl;
 }
 
+/*
+ * The settings are saved to a temporary file next to the config file, which
+ * then replaces it. After a power cut the config file is then either the old
+ * one or the new one, never part of one: the new file is on the card before
+ * the rename (fsync), the rename is atomic, and the directory is flushed so
+ * the rename itself is kept. A config file reached through a link is replaced
+ * where it is, so the link stays.
+ */
+static string realConfigPath(const string &configFile)
+{
+    char real[PATH_MAX];
+    if (realpath(configFile.c_str(), real) != nullptr)
+        return string(real);
+    return configFile;
+}
+
+static string tempConfigPath(const string &configFile)
+{
+    return realConfigPath(configFile) + ".tmp";
+}
+
+/* Replace the config file by the temporary file. false if it could not. */
+static bool replaceConfigFile(const string &configFile)
+{
+    string target = realConfigPath(configFile);
+    string temp = target + ".tmp";
+    struct stat old;
+    int fd = open(temp.c_str(), O_RDONLY);
+    if (fd < 0)
+        return false;
+    if (stat(target.c_str(), &old) == 0)
+    {
+        // keep the old file's permissions and, when we may, its owner
+        fchmod(fd, old.st_mode & 07777);
+        if (fchown(fd, old.st_uid, old.st_gid) != 0)
+        { /* not root: the file stays ours */
+        }
+    }
+    bool synced = fsync(fd) == 0;
+    close(fd);
+    if (!synced || rename(temp.c_str(), target.c_str()) != 0)
+        return false;
+    string::size_type slash = target.rfind('/');
+    string dir = slash == string::npos ? "." : (slash == 0 ? "/" : target.substr(0, slash));
+    fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd >= 0)
+    {
+        fsync(fd); // if this fails, the old file is what a power cut would leave: still whole
+        close(fd);
+    }
+    return true;
+}
+
 bool nodeConfigurator::saveConfig()
 {
     configLock lock(&m_mutex_config); // the settings are read and written by several threads
 
     std::map<string, string>::iterator it;
-    ofstream f(configFile, std::ios::trunc);
+    ofstream f(tempConfigPath(configFile), std::ios::trunc);
+    stringstream ss;
 
-    /*
-     * The settings are saved to a temporary file next to the config file, which
-     * then replaces it. After a power cut the config file is then either the old
-     * one or the new one, never part of one: the new file is on the card before
-     * the rename (fsync), the rename is atomic, and the directory is flushed so
-     * the rename itself is kept. A config file reached through a link is replaced
-     * where it is, so the link stays.
-     */
-    static string realConfigPath(const string &configFile)
+    if (!f.is_open())
     {
-        char real[PATH_MAX];
-        if (realpath(configFile.c_str(), real) != nullptr)
-            return string(real);
-        return configFile;
+        if (logger != nullptr)
+            logger->error("Error writing the config file.");
+        else
+            std::cerr << "Error writing the config file." << std::endl;
+        return false;
     }
 
-    static string tempConfigPath(const string &configFile)
+    std::vector<string>::iterator sit;
+
+    for (it = config.begin(); it != config.end(); it++)
     {
-        return realConfigPath(configFile) + ".tmp";
-    }
-
-    /* Replace the config file by the temporary file. false if it could not. */
-    static bool replaceConfigFile(const string &configFile)
-    {
-        string target = realConfigPath(configFile);
-        string temp = target + ".tmp";
-        struct stat old;
-        int fd = open(temp.c_str(), O_RDONLY);
-        if (fd < 0)
-            return false;
-        if (stat(target.c_str(), &old) == 0)
+        // check if quoted config
+        sit = find(not_quoted_config.begin(), not_quoted_config.end(), it->first);
+        if (sit == not_quoted_config.end())
         {
-            // keep the old file's permissions and, when we may, its owner
-            fchmod(fd, old.st_mode & 07777);
-            if (fchown(fd, old.st_uid, old.st_gid) != 0)
-            { /* not root: the file stays ours */
-            }
+            // quoted data
+            f << it->first << "=" << "\"" << it->second << "\"" << std::endl;
         }
-        bool synced = fsync(fd) == 0;
-        close(fd);
-        if (!synced || rename(temp.c_str(), target.c_str()) != 0)
-            return false;
-        string::size_type slash = target.rfind('/');
-        string dir = slash == string::npos ? "." : (slash == 0 ? "/" : target.substr(0, slash));
-        fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-        if (fd >= 0)
+        else
+            f << it->first << "=" << it->second << std::endl;
+        if (logger != nullptr)
         {
-            fsync(fd); // if this fails, the old file is what a power cut would leave: still whole
-            close(fd);
-        }
-        return true;
-    }
-
-    bool nodeConfigurator::saveConfig()
-    {
-
-        std::map<string, string>::iterator it;
-        ofstream f(tempConfigPath(configFile), std::ios::trunc);
-        stringstream ss;
-
-        if (!f.is_open())
-        {
-            if (logger != nullptr)
-                logger->error("Error writing the config file.");
-            else
-                std::cerr << "Error writing the config file." << std::endl;
-            return false;
-        }
-
-        std::vector<string>::iterator sit;
-
-        for (it = config.begin(); it != config.end(); it++)
-        {
-            // check if quoted config
-            sit = find(not_quoted_config.begin(), not_quoted_config.end(), it->first);
-            if (sit == not_quoted_config.end())
+            if (logger->getPriority() == log4cpp::Priority::DEBUG)
             {
-                // quoted data
-                f << it->first << "=" << "\"" << it->second << "\"" << std::endl;
-            }
-            else
-                f << it->first << "=" << it->second << std::endl;
-            if (logger != nullptr)
-            {
-                if (logger->getPriority() == log4cpp::Priority::DEBUG)
-                {
-                    ss.clear();
-                    ss.str("");
-                    ss << "Saving [";
-                    ss << it->first;
-                    ss << "='";
-                    ss << it->second;
-                    ss << "']";
-                    logger->debug("%s", ss.str().c_str()); // the text may hold a %
-                }
+                ss.clear();
+                ss.str("");
+                ss << "Saving [";
+                ss << it->first;
+                ss << "='";
+                ss << it->second;
+                ss << "']";
+                logger->debug("%s", ss.str().c_str()); // the text may hold a %
             }
         }
-        f.close();
-        if (!f || !replaceConfigFile(configFile))
-        {
-            unlink(tempConfigPath(configFile).c_str());
-            if (logger != nullptr)
-                logger->error("Error writing the config file.");
-            else
-                std::cerr << "Error writing the config file." << std::endl;
-            return false;
-        }
+    }
+    f.close();
+    if (!f || !replaceConfigFile(configFile))
+    {
+        unlink(tempConfigPath(configFile).c_str());
+        if (logger != nullptr)
+            logger->error("Error writing the config file.");
+        else
+            std::cerr << "Error writing the config file." << std::endl;
+        return false;
+    }
+    loadConfig();
+    return true;
+}
+
+string nodeConfigurator::getStringConfig(string key)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string ret;
+    ret = "";
+
+    if (config.size() == 0)
+    {
+        return ret;
+    }
+    std::map<string, string>::iterator it;
+    it = config.find(key);
+    if (it == config.end())
+    {
+        return ret;
+    }
+    return it->second;
+}
+
+int nodeConfigurator::getIntConfig(string key)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    int ret = INTERROR;
+
+    if (config.size() == 0)
+        return ret;
+
+    std::map<string, string>::iterator it;
+    it = config.find(key);
+
+    if (it == config.end())
+        return ret;
+
+    try
+    {
+        ret = atoi(it->second.c_str());
+    }
+    catch (...)
+    {
+        if (logger != nullptr)
+            logger->error("Failed to convert %s to int", it->second.c_str());
+        else
+            std::cout << "Failed to convert " << it->second.c_str() << " to int" << std::endl;
+    }
+    return ret;
+}
+
+string nodeConfigurator::getNodeName()
+{
+    return string(NODE_NAME);
+}
+
+// saves the string to config file
+string nodeConfigurator::getMomentaryFn(bool fresh /*=true*/)
+{
+    string ret;
+    if (fresh)
         loadConfig();
+    ret = getStringConfig(TAG_FNMOM);
+    return ret;
+}
+// gets the string to config file
+bool nodeConfigurator::setMomentaryFn(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_FNMOM) == config.end())
+        return false;
+    config[TAG_FNMOM] = val;
+    return true;
+}
+// transform the bits in the array to the momentary string
+// number comma separated
+string nodeConfigurator::nvToMomentary()
+{
+    int i;
+    byte a, fn, j;
+    fn = 0;
+    stringstream ss;
+    string fns;
+
+    for (i = 0; i < MFN_SIZE; i++)
+    {
+        a = NV[i + P_MOMENTARY_FNS];
+        for (j = 0; j < 8; j++)
+        {
+            if (((a >> (7 - j)) & 0x01) == 1)
+            {
+                ss << int(fn);
+                ss << ",";
+            }
+            fn++;
+        }
+    }
+    fns = ss.str();
+    if (fns.size() > 0)
+    {
+        // delete the last commma
+        fns = fns.substr(0, fns.size() - 1);
+    }
+    return fns;
+}
+
+void nodeConfigurator::momentaryFnsToNVs()
+{
+    string val;
+    int i;
+    byte t;
+    char fns[MFN_SIZE];
+    int idx, ibyte;
+
+    memset(fns, 0, MFN_SIZE);
+
+    val = getMomentaryFn();
+
+    if (val.size() > 0)
+    {
+        vector<string> vals;
+        vals = split(val, ',', vals);
+
+        logger->debug("Config: loading fns:%s size:%d to NVs", val.c_str(), vals.size());
+
+        if (!vals.empty())
+        {
+            for (auto s : vals)
+            {
+                i = atoi(s.c_str());
+                logger->debug("Config - Set Fn %d to momentary", i);
+                if (i < FN_SIZE)
+                {
+                    if (i < 8)
+                        ibyte = 0;
+                    if (i > 7 && i < 16)
+                        ibyte = 1;
+                    if (i > 15 && i < 24)
+                        ibyte = 2;
+                    if (i > 23 && i < 32)
+                        ibyte = 3;
+                    if (i > 31)
+                        return;
+                    t = 1;
+                    idx = 7 - (i - ibyte * 8);
+                    fns[ibyte] = fns[ibyte] | t << idx;
+                }
+            }
+            logger->debug("FN momentary bytes %02x %02x %02x %02x", fns[0], fns[1], fns[2], fns[3]);
+            // copy to memory
+            for (i = 0; i < MFN_SIZE; i++)
+            {
+                NV[i + P_MOMENTARY_FNS] = fns[i];
+            }
+        }
+    }
+}
+
+vector<string> &nodeConfigurator::split(const string &s, char delim, vector<string> &elems)
+{
+    stringstream ss(s + ' ');
+    string item;
+    while (getline(ss, item, delim))
+    {
+        elems.push_back(item);
+    }
+    return elems;
+}
+
+// general function that gets an array index and size and get the string
+string nodeConfigurator::nvToString(int index, int slen)
+{
+    stringstream ss;
+    int i;
+    for (i = 0; i < slen; i++)
+    {
+        if (NV[index + i] == 0)
+            continue;
+        ss << NV[index + i];
+    }
+    return ss.str();
+}
+
+// general function that gets an array index and size and get the integer
+//  the first byte is the highest byte
+int nodeConfigurator::nvToInt(int index, int slen)
+{
+    int val;
+    int i;
+    val = 0;
+    for (i = 0; i < slen; i++)
+    {
+        // val = val << 8;
+        val = val | NV[index + i] << 8 * i;
+    }
+    return val;
+}
+
+bool nodeConfigurator::nvToApMode()
+{
+
+    if ((NV[PARAM1] & 0x01) == 1)
+    {
         return true;
     }
+    return false;
+}
 
-    string nodeConfigurator::getStringConfig(string key)
+bool nodeConfigurator::nvToCanGrid()
+{
+
+    if ((NV[PARAM1] & 0x02) == 2)
     {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string ret;
-        ret = "";
-
-        if (config.size() == 0)
-        {
-            return ret;
-        }
-        std::map<string, string>::iterator it;
-        it = config.find(key);
-        if (it == config.end())
-        {
-            return ret;
-        }
-        return it->second;
+        return true;
     }
+    return false;
+}
 
-    int nodeConfigurator::getIntConfig(string key)
+bool nodeConfigurator::nvToApNoPassword()
+{
+
+    if ((NV[PARAM1] & 0b00010000) == 0b00010000)
     {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        int ret = INTERROR;
+        return true;
+    }
+    return false;
+}
 
-        if (config.size() == 0)
-            return ret;
+bool nodeConfigurator::nvToCreateLogfile()
+{
 
-        std::map<string, string>::iterator it;
-        it = config.find(key);
+    if ((NV[PARAM1] & 0b00100000) == 0b00100000)
+    {
+        return true;
+    }
+    return false;
+}
 
-        if (it == config.end())
-            return ret;
+bool nodeConfigurator::nvToEdserver()
+{
 
-        try
+    if ((NV[PARAM1] & 0b01000000) == 0b01000000)
+    {
+        return true;
+    }
+    return false;
+}
+
+int nodeConfigurator::nvToLogLevel()
+{
+    return (NV[PARAM1] & 0x0C) >> 2;
+}
+
+bool nodeConfigurator::setTcpPort(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_TCP_PORT) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_TCP_PORT] = ss.str();
+    return true;
+}
+
+int nodeConfigurator::getTcpPort()
+{
+    int ret;
+    ret = getIntConfig(TAG_TCP_PORT);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_TCP_PORT);
+        if (r.size() > 0)
         {
-            ret = atoi(it->second.c_str());
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+            }
         }
-        catch (...)
+        else
         {
             if (logger != nullptr)
-                logger->error("Failed to convert %s to int", it->second.c_str());
+                logger->error("Failed to get tcp port. Default is 30");
             else
-                std::cout << "Failed to convert " << it->second.c_str() << " to int" << std::endl;
+                std::cout << "Failed to get tcp port. Default is 30" << std::endl;
         }
-        return ret;
+        ret = 5555;
     }
+    return ret;
+}
 
-    string nodeConfigurator::getNodeName()
+int nodeConfigurator::getcanGridPort()
+{
+    int ret;
+    ret = getIntConfig(TAG_GRID_PORT);
+    if (ret == INTERROR)
     {
-        return string(NODE_NAME);
+        string r = getStringConfig(TAG_GRID_PORT);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Failed to get the grid tcp port. Default is 31");
+            else
+                std::cout << "Failed to get the grid tcp port. Default is 31" << std::endl;
+        }
+        ret = 5550;
     }
+    return ret;
+}
+bool nodeConfigurator::setCanGridPort(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_GRID_PORT) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_GRID_PORT] = ss.str();
+    return true;
+}
 
-    // saves the string to config file
-    string nodeConfigurator::getMomentaryFn(bool fresh /*=true*/)
+int nodeConfigurator::getCanID(bool fresh /*=true*/)
+{
+    int ret;
+    if (fresh)
+        loadConfig();
+    ret = getIntConfig(TAG_CANID);
+    if (ret == INTERROR)
     {
-        string ret;
-        if (fresh)
-            loadConfig();
-        ret = getStringConfig(TAG_FNMOM);
-        return ret;
+        string r = getStringConfig(TAG_CANID);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Failed to get the canid. Default is %d", DEFAULT_CANID);
+            else
+                std::cout << "Failed to get the canid. Default is " << DEFAULT_CANID << std::endl;
+        }
+        ret = DEFAULT_CANID;
     }
-    // gets the string to config file
-    bool nodeConfigurator::setMomentaryFn(string val)
+    return ret;
+}
+bool nodeConfigurator::setCanID(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_CANID) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_CANID] = ss.str();
+    return true;
+}
+
+int nodeConfigurator::getNodeNumber(bool fresh /*=true*/)
+{
+    int ret;
+    if (fresh)
+        loadConfig();
+    ret = getIntConfig(TAG_NN);
+    if (ret == INTERROR)
     {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_FNMOM) == config.end())
-            return false;
-        config[TAG_FNMOM] = val;
+        string r = getStringConfig(TAG_NN);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Failed to get the node_number. Default is %d", DEFAULT_NN);
+            else
+                std::cout << "Failed to get the node_number. Default is " << DEFAULT_NN << std::endl;
+        }
+        ret = DEFAULT_NN;
+    }
+    return ret;
+}
+bool nodeConfigurator::setNodeNumber(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_NN) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_NN] = ss.str();
+    return saveConfig();
+}
+
+bool nodeConfigurator::AttrIsYes(string val)
+{
+    // Convert attribute value string to lowercase
+    std::transform(val.begin(), val.end(), val.begin(), ::tolower);
+    if (val.compare("y") == 0)
         return true;
-    }
-    // transform the bits in the array to the momentary string
-    // number comma separated
-    string nodeConfigurator::nvToMomentary()
+    return false;
+}
+
+bool nodeConfigurator::getAPMode()
+{
+    string ret;
+    ret = getStringConfig(TAG_AP_MODE);
+    if (ret.empty())
     {
-        int i;
-        byte a, fn, j;
-        fn = 0;
-        stringstream ss;
-        string fns;
-
-        for (i = 0; i < MFN_SIZE; i++)
-        {
-            a = NV[i + P_MOMENTARY_FNS];
-            for (j = 0; j < 8; j++)
-            {
-                if (((a >> (7 - j)) & 0x01) == 1)
-                {
-                    ss << int(fn);
-                    ss << ",";
-                }
-                fn++;
-            }
-        }
-        fns = ss.str();
-        if (fns.size() > 0)
-        {
-            // delete the last commma
-            fns = fns.substr(0, fns.size() - 1);
-        }
-        return fns;
-    }
-
-    void nodeConfigurator::momentaryFnsToNVs()
-    {
-        string val;
-        int i;
-        byte t;
-        char fns[MFN_SIZE];
-        int idx, ibyte;
-
-        memset(fns, 0, MFN_SIZE);
-
-        val = getMomentaryFn();
-
-        if (val.size() > 0)
-        {
-            vector<string> vals;
-            vals = split(val, ',', vals);
-
-            logger->debug("Config: loading fns:%s size:%d to NVs", val.c_str(), vals.size());
-
-            if (!vals.empty())
-            {
-                for (auto s : vals)
-                {
-                    i = atoi(s.c_str());
-                    logger->debug("Config - Set Fn %d to momentary", i);
-                    if (i < FN_SIZE)
-                    {
-                        if (i < 8)
-                            ibyte = 0;
-                        if (i > 7 && i < 16)
-                            ibyte = 1;
-                        if (i > 15 && i < 24)
-                            ibyte = 2;
-                        if (i > 23 && i < 32)
-                            ibyte = 3;
-                        if (i > 31)
-                            return;
-                        t = 1;
-                        idx = 7 - (i - ibyte * 8);
-                        fns[ibyte] = fns[ibyte] | t << idx;
-                    }
-                }
-                logger->debug("FN momentary bytes %02x %02x %02x %02x", fns[0], fns[1], fns[2], fns[3]);
-                // copy to memory
-                for (i = 0; i < MFN_SIZE; i++)
-                {
-                    NV[i + P_MOMENTARY_FNS] = fns[i];
-                }
-            }
-        }
-    }
-
-    vector<string> &nodeConfigurator::split(const string &s, char delim, vector<string> &elems)
-    {
-        stringstream ss(s + ' ');
-        string item;
-        while (getline(ss, item, delim))
-        {
-            elems.push_back(item);
-        }
-        return elems;
-    }
-
-    // general function that gets an array index and size and get the string
-    string nodeConfigurator::nvToString(int index, int slen)
-    {
-        stringstream ss;
-        int i;
-        for (i = 0; i < slen; i++)
-        {
-            if (NV[index + i] == 0)
-                continue;
-            ss << NV[index + i];
-        }
-        return ss.str();
-    }
-
-    // general function that gets an array index and size and get the integer
-    //  the first byte is the highest byte
-    int nodeConfigurator::nvToInt(int index, int slen)
-    {
-        int val;
-        int i;
-        val = 0;
-        for (i = 0; i < slen; i++)
-        {
-            // val = val << 8;
-            val = val | NV[index + i] << 8 * i;
-        }
-        return val;
-    }
-
-    bool nodeConfigurator::nvToApMode()
-    {
-
-        if ((NV[PARAM1] & 0x01) == 1)
-        {
-            return true;
-        }
+        if (logger != nullptr)
+            logger->error("Failed to get ap_mode . Default is false");
+        else
+            std::cout << "Failed to get ap_mode . Default is false" << std::endl;
         return false;
     }
+    // if ((ret.compare("true") == 0) | (ret.compare("TRUE") == 0) | (ret.compare("True") == 0)){
+    //    return true;
+    // }
+    return AttrIsYes(ret);
+}
+bool nodeConfigurator::setAPMode(bool apmode)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (apmode)
+        r = "Y";
+    else
+        r = "N";
 
-    bool nodeConfigurator::nvToCanGrid()
+    if (config.find(TAG_AP_MODE) == config.end())
+        return false;
+    config[TAG_AP_MODE] = r;
+    return true;
+}
+
+bool nodeConfigurator::getEdserver()
+{
+    string ret;
+    ret = getStringConfig(TAG_ED_SERVER);
+    if (ret.empty())
     {
+        if (logger != nullptr)
+            logger->error("Failed to get edserver . Default is true");
+        else
+            std::cout << "Failed to get edserver . Default is true" << std::endl;
+        return true;
+    }
+    return AttrIsYes(ret);
+}
+bool nodeConfigurator::setEdserver(bool edserver)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (edserver)
+        r = "Y";
+    else
+        r = "N";
 
-        if ((NV[PARAM1] & 0x02) == 2)
-        {
-            return true;
-        }
+    if (config.find(TAG_ED_SERVER) == config.end())
+        return false;
+    config[TAG_ED_SERVER] = r;
+    return true;
+}
+
+bool nodeConfigurator::getAPNoPassword()
+{
+    string ret;
+    ret = getStringConfig(TAG_NO_PASSWD);
+    if (ret.empty())
+    {
+        if (logger != nullptr)
+            logger->error("Failed to get ap no password. Default is false");
+        else
+            std::cout << "Failed to get ap no password. Default is false" << std::endl;
         return false;
     }
+    return AttrIsYes(ret);
+}
+bool nodeConfigurator::setAPNoPassword(bool mode)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (mode)
+        r = "Y";
+    else
+        r = "N";
 
-    bool nodeConfigurator::nvToApNoPassword()
+    if (config.find(TAG_NO_PASSWD) == config.end())
+        return false;
+    config[TAG_NO_PASSWD] = r;
+    return true;
+}
+
+bool nodeConfigurator::getCreateLogfile()
+{
+    string ret;
+    ret = getStringConfig(TAG_CREATE_LOGFILE);
+    if (ret.empty())
     {
-
-        if ((NV[PARAM1] & 0b00010000) == 0b00010000)
-        {
-            return true;
-        }
+        if (logger != nullptr)
+            logger->error("Failed to get create log tag. Default is false");
+        else
+            std::cout << "Failed to get create log tag. Default is false" << std::endl;
         return false;
     }
+    return AttrIsYes(ret);
+}
+bool nodeConfigurator::setCreateLogfile(bool mode)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (mode)
+        r = "Y";
+    else
+        r = "N";
 
-    bool nodeConfigurator::nvToCreateLogfile()
+    if (config.find(TAG_CREATE_LOGFILE) == config.end())
+        return false;
+    config[TAG_CREATE_LOGFILE] = r;
+    return true;
+}
+
+bool nodeConfigurator::isCanGridEnabled()
+{
+    string ret;
+    ret = getStringConfig(TAG_CAN_GRID);
+    if (ret.empty())
     {
-
-        if ((NV[PARAM1] & 0b00100000) == 0b00100000)
-        {
-            return true;
-        }
+        if (logger != nullptr)
+            logger->error("Failed to get create log tag. Default is false");
+        else
+            std::cout << "Failed to get create log tag. Default is false" << std::endl;
         return false;
     }
+    return AttrIsYes(ret);
+}
+bool nodeConfigurator::enableCanGrid(bool grid)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (grid)
+        r = "Y";
+    else
+        r = "N";
 
-    bool nodeConfigurator::nvToEdserver()
+    if (config.find(TAG_CAN_GRID) == config.end())
+        return false;
+    config[TAG_CAN_GRID] = r;
+    return true;
+}
+
+bool nodeConfigurator::setSSID(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_SSID) == config.end())
+        return false;
+    config[TAG_SSID] = val;
+    return true;
+}
+string nodeConfigurator::getSSID()
+{
+    string ret;
+    ret = getStringConfig(TAG_SSID);
+    return ret;
+}
+
+bool nodeConfigurator::setPassword(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_PASSWD) == config.end())
+        return false;
+
+    config[TAG_PASSWD] = val;
+    return true;
+}
+string nodeConfigurator::getPassword()
+{
+    string ret;
+    ret = getStringConfig(TAG_PASSWD);
+    return ret;
+}
+
+bool nodeConfigurator::setRouterSSID(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_ROUTER_SSID) == config.end())
+        return false;
+    config[TAG_ROUTER_SSID] = val;
+    return true;
+}
+
+string nodeConfigurator::getRouterSSID()
+{
+    string ret;
+    ret = getStringConfig(TAG_ROUTER_SSID);
+    return ret;
+}
+
+bool nodeConfigurator::setRouterPassword(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_ROUTER_PASSWD) == config.end())
+        return false;
+    config[TAG_ROUTER_PASSWD] = val;
+    return true;
+}
+string nodeConfigurator::getRouterPassword()
+{
+    string ret;
+    ret = getStringConfig(TAG_ROUTER_PASSWD);
+    return ret;
+}
+
+bool nodeConfigurator::setLogLevel(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_LOGLEVEL) == config.end())
+        return false;
+    config[TAG_LOGLEVEL] = val;
+    return true;
+}
+string nodeConfigurator::getLogLevel()
+{
+    string ret;
+    ret = getStringConfig(TAG_LOGLEVEL);
+    if (ret.empty())
     {
+        if (logger != nullptr)
+            logger->error("Failed to get log level name. Default is WARN");
+        else
+            std::cout << "Failed to get log level name. Default is WARN" << std::endl;
+        ret = "WARN";
+    }
+    return ret;
+}
 
-        if ((NV[PARAM1] & 0b01000000) == 0b01000000)
-        {
-            return true;
-        }
+bool nodeConfigurator::setLogFile(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_LOGFILE) == config.end())
+        return false;
+    config[TAG_LOGFILE] = val;
+    return true;
+}
+string nodeConfigurator::getLogFile()
+{
+    string ret;
+    ret = getStringConfig(TAG_LOGFILE);
+    if (ret.empty())
+    {
+        if (logger != nullptr)
+            logger->error("Failed to get log file name. Default is canpi.log");
+        else
+            std::cout << "Failed to get log file name. Default is canpi.log" << std::endl;
+        ret = "canpi.log";
+    }
+    return ret;
+}
+
+bool nodeConfigurator::setServiceName(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_SERV_NAME) == config.end())
+        return false;
+    config[TAG_SERV_NAME] = val;
+    return true;
+}
+string nodeConfigurator::getServiceName()
+{
+    string ret;
+    ret = getStringConfig(TAG_SERV_NAME);
+    return ret;
+}
+
+bool nodeConfigurator::setLogAppend(bool val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (val)
+        r = "Y";
+    else
+        r = "N";
+
+    if (config.find(TAG_LOGAPPEND) == config.end())
+        return false;
+    config[TAG_LOGAPPEND] = r;
+    return true;
+}
+bool nodeConfigurator::getLogAppend()
+{
+    string ret;
+    ret = getStringConfig(TAG_LOGAPPEND);
+    if (ret.empty())
+    {
+        if (logger != nullptr)
+            logger->error("Failed to get logappend . Default is false");
+        else
+            std::cout << "Failed to get logappend . Default is false" << std::endl;
         return false;
     }
+    return AttrIsYes(ret);
+}
 
-    int nodeConfigurator::nvToLogLevel()
-    {
-        return (NV[PARAM1] & 0x0C) >> 2;
-    }
+bool nodeConfigurator::setLogConsole(bool val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string r;
+    if (val)
+        r = "Y";
+    else
+        r = "N";
 
-    bool nodeConfigurator::setTcpPort(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_TCP_PORT) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_TCP_PORT] = ss.str();
-        return true;
-    }
+    if (config.find(TAG_LOGCONSOLE) == config.end())
+        return false;
+    config[TAG_LOGCONSOLE] = r;
+    return true;
+}
 
-    int nodeConfigurator::getTcpPort()
+bool nodeConfigurator::getLogConsole()
+{
+    string ret;
+    ret = getStringConfig(TAG_LOGCONSOLE);
+    if (ret.empty())
     {
-        int ret;
-        ret = getIntConfig(TAG_TCP_PORT);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_TCP_PORT);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get tcp port. Default is 30");
-                else
-                    std::cout << "Failed to get tcp port. Default is 30" << std::endl;
-            }
-            ret = 5555;
-        }
-        return ret;
-    }
-
-    int nodeConfigurator::getcanGridPort()
-    {
-        int ret;
-        ret = getIntConfig(TAG_GRID_PORT);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_GRID_PORT);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get the grid tcp port. Default is 31");
-                else
-                    std::cout << "Failed to get the grid tcp port. Default is 31" << std::endl;
-            }
-            ret = 5550;
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setCanGridPort(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_GRID_PORT) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_GRID_PORT] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getCanID(bool fresh /*=true*/)
-    {
-        int ret;
-        if (fresh)
-            loadConfig();
-        ret = getIntConfig(TAG_CANID);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_CANID);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get the canid. Default is %d", DEFAULT_CANID);
-                else
-                    std::cout << "Failed to get the canid. Default is " << DEFAULT_CANID << std::endl;
-            }
-            ret = DEFAULT_CANID;
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setCanID(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_CANID) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_CANID] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getNodeNumber(bool fresh /*=true*/)
-    {
-        int ret;
-        if (fresh)
-            loadConfig();
-        ret = getIntConfig(TAG_NN);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_NN);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get the node_number. Default is %d", DEFAULT_NN);
-                else
-                    std::cout << "Failed to get the node_number. Default is " << DEFAULT_NN << std::endl;
-            }
-            ret = DEFAULT_NN;
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setNodeNumber(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_NN) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_NN] = ss.str();
-        return saveConfig();
-    }
-
-    bool nodeConfigurator::AttrIsYes(string val)
-    {
-        // Convert attribute value string to lowercase
-        std::transform(val.begin(), val.end(), val.begin(), ::tolower);
-        if (val.compare("y") == 0)
-            return true;
+        if (logger != nullptr)
+            logger->error("Failed to get log console . Default is false");
+        else
+            std::cout << "Failed to get log console . Default is false" << std::endl;
         return false;
     }
+    return AttrIsYes(ret);
+}
 
-    bool nodeConfigurator::getAPMode()
+bool nodeConfigurator::setTurnoutFile(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_TURNOUT) == config.end())
+        return false;
+    config[TAG_TURNOUT] = val;
+    return true;
+}
+string nodeConfigurator::getTurnoutFile(bool fresh /*=true*/)
+{
+    string ret;
+    if (fresh)
+        loadConfig();
+    ret = getStringConfig(TAG_TURNOUT);
+    if (ret.empty())
     {
-        string ret;
-        ret = getStringConfig(TAG_AP_MODE);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get ap_mode . Default is false");
-            else
-                std::cout << "Failed to get ap_mode . Default is false" << std::endl;
-            return false;
-        }
-        // if ((ret.compare("true") == 0) | (ret.compare("TRUE") == 0) | (ret.compare("True") == 0)){
-        //    return true;
-        // }
-        return AttrIsYes(ret);
-    }
-    bool nodeConfigurator::setAPMode(bool apmode)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (apmode)
-            r = "Y";
+        if (logger != nullptr)
+            logger->error("Failed to get turnout file name. Defaul is turnout.txt");
         else
-            r = "N";
-
-        if (config.find(TAG_AP_MODE) == config.end())
-            return false;
-        config[TAG_AP_MODE] = r;
-        return true;
+            std::cout << "Failed to get turnout file name. Defaul is turnout.txt" << std::endl;
+        ret = "turnout.txt";
     }
+    return ret;
+}
 
-    bool nodeConfigurator::getEdserver()
+bool nodeConfigurator::setCanDevice(string val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_CANDEVICE) == config.end())
+        return false;
+    config[TAG_CANDEVICE] = val;
+    return true;
+}
+string nodeConfigurator::getCanDevice()
+{
+    string ret;
+    ret = getStringConfig(TAG_CANDEVICE);
+    if (ret.empty())
     {
-        string ret;
-        ret = getStringConfig(TAG_ED_SERVER);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get edserver . Default is true");
-            else
-                std::cout << "Failed to get edserver . Default is true" << std::endl;
-            return true;
-        }
-        return AttrIsYes(ret);
-    }
-    bool nodeConfigurator::setEdserver(bool edserver)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (edserver)
-            r = "Y";
+        if (logger != nullptr)
+            logger->error("Failed to get the can device. Default is can0");
         else
-            r = "N";
-
-        if (config.find(TAG_ED_SERVER) == config.end())
-            return false;
-        config[TAG_ED_SERVER] = r;
-        return true;
+            std::cout << "Failed to get the can device. Default is can0" << std::endl;
+        ret = "can0";
     }
+    return ret;
+}
 
-    bool nodeConfigurator::getAPNoPassword()
+int nodeConfigurator::getApChannel()
+{
+    int ret;
+    ret = getIntConfig(TAG_APCHANNEL);
+    if (ret == INTERROR)
     {
-        string ret;
-        ret = getStringConfig(TAG_NO_PASSWD);
-        if (ret.empty())
+        string r = getStringConfig(TAG_APCHANNEL);
+        if (r.size() > 0)
         {
-            if (logger != nullptr)
-                logger->error("Failed to get ap no password. Default is false");
-            else
-                std::cout << "Failed to get ap no password. Default is false" << std::endl;
-            return false;
-        }
-        return AttrIsYes(ret);
-    }
-    bool nodeConfigurator::setAPNoPassword(bool mode)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (mode)
-            r = "Y";
-        else
-            r = "N";
-
-        if (config.find(TAG_NO_PASSWD) == config.end())
-            return false;
-        config[TAG_NO_PASSWD] = r;
-        return true;
-    }
-
-    bool nodeConfigurator::getCreateLogfile()
-    {
-        string ret;
-        ret = getStringConfig(TAG_CREATE_LOGFILE);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get create log tag. Default is false");
-            else
-                std::cout << "Failed to get create log tag. Default is false" << std::endl;
-            return false;
-        }
-        return AttrIsYes(ret);
-    }
-    bool nodeConfigurator::setCreateLogfile(bool mode)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (mode)
-            r = "Y";
-        else
-            r = "N";
-
-        if (config.find(TAG_CREATE_LOGFILE) == config.end())
-            return false;
-        config[TAG_CREATE_LOGFILE] = r;
-        return true;
-    }
-
-    bool nodeConfigurator::isCanGridEnabled()
-    {
-        string ret;
-        ret = getStringConfig(TAG_CAN_GRID);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get create log tag. Default is false");
-            else
-                std::cout << "Failed to get create log tag. Default is false" << std::endl;
-            return false;
-        }
-        return AttrIsYes(ret);
-    }
-    bool nodeConfigurator::enableCanGrid(bool grid)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (grid)
-            r = "Y";
-        else
-            r = "N";
-
-        if (config.find(TAG_CAN_GRID) == config.end())
-            return false;
-        config[TAG_CAN_GRID] = r;
-        return true;
-    }
-
-    bool nodeConfigurator::setSSID(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_SSID) == config.end())
-            return false;
-        config[TAG_SSID] = val;
-        return true;
-    }
-    string nodeConfigurator::getSSID()
-    {
-        string ret;
-        ret = getStringConfig(TAG_SSID);
-        return ret;
-    }
-
-    bool nodeConfigurator::setPassword(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_PASSWD) == config.end())
-            return false;
-
-        config[TAG_PASSWD] = val;
-        return true;
-    }
-    string nodeConfigurator::getPassword()
-    {
-        string ret;
-        ret = getStringConfig(TAG_PASSWD);
-        return ret;
-    }
-
-    bool nodeConfigurator::setRouterSSID(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_ROUTER_SSID) == config.end())
-            return false;
-        config[TAG_ROUTER_SSID] = val;
-        return true;
-    }
-
-    string nodeConfigurator::getRouterSSID()
-    {
-        string ret;
-        ret = getStringConfig(TAG_ROUTER_SSID);
-        return ret;
-    }
-
-    bool nodeConfigurator::setRouterPassword(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_ROUTER_PASSWD) == config.end())
-            return false;
-        config[TAG_ROUTER_PASSWD] = val;
-        return true;
-    }
-    string nodeConfigurator::getRouterPassword()
-    {
-        string ret;
-        ret = getStringConfig(TAG_ROUTER_PASSWD);
-        return ret;
-    }
-
-    bool nodeConfigurator::setLogLevel(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_LOGLEVEL) == config.end())
-            return false;
-        config[TAG_LOGLEVEL] = val;
-        return true;
-    }
-    string nodeConfigurator::getLogLevel()
-    {
-        string ret;
-        ret = getStringConfig(TAG_LOGLEVEL);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get log level name. Default is WARN");
-            else
-                std::cout << "Failed to get log level name. Default is WARN" << std::endl;
-            ret = "WARN";
-        }
-        return ret;
-    }
-
-    bool nodeConfigurator::setLogFile(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_LOGFILE) == config.end())
-            return false;
-        config[TAG_LOGFILE] = val;
-        return true;
-    }
-    string nodeConfigurator::getLogFile()
-    {
-        string ret;
-        ret = getStringConfig(TAG_LOGFILE);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get log file name. Default is canpi.log");
-            else
-                std::cout << "Failed to get log file name. Default is canpi.log" << std::endl;
-            ret = "canpi.log";
-        }
-        return ret;
-    }
-
-    bool nodeConfigurator::setServiceName(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_SERV_NAME) == config.end())
-            return false;
-        config[TAG_SERV_NAME] = val;
-        return true;
-    }
-    string nodeConfigurator::getServiceName()
-    {
-        string ret;
-        ret = getStringConfig(TAG_SERV_NAME);
-        return ret;
-    }
-
-    bool nodeConfigurator::setLogAppend(bool val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (val)
-            r = "Y";
-        else
-            r = "N";
-
-        if (config.find(TAG_LOGAPPEND) == config.end())
-            return false;
-        config[TAG_LOGAPPEND] = r;
-        return true;
-    }
-    bool nodeConfigurator::getLogAppend()
-    {
-        string ret;
-        ret = getStringConfig(TAG_LOGAPPEND);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get logappend . Default is false");
-            else
-                std::cout << "Failed to get logappend . Default is false" << std::endl;
-            return false;
-        }
-        return AttrIsYes(ret);
-    }
-
-    bool nodeConfigurator::setLogConsole(bool val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        string r;
-        if (val)
-            r = "Y";
-        else
-            r = "N";
-
-        if (config.find(TAG_LOGCONSOLE) == config.end())
-            return false;
-        config[TAG_LOGCONSOLE] = r;
-        return true;
-    }
-
-    bool nodeConfigurator::getLogConsole()
-    {
-        string ret;
-        ret = getStringConfig(TAG_LOGCONSOLE);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get log console . Default is false");
-            else
-                std::cout << "Failed to get log console . Default is false" << std::endl;
-            return false;
-        }
-        return AttrIsYes(ret);
-    }
-
-    bool nodeConfigurator::setTurnoutFile(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_TURNOUT) == config.end())
-            return false;
-        config[TAG_TURNOUT] = val;
-        return true;
-    }
-    string nodeConfigurator::getTurnoutFile(bool fresh /*=true*/)
-    {
-        string ret;
-        if (fresh)
-            loadConfig();
-        ret = getStringConfig(TAG_TURNOUT);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get turnout file name. Defaul is turnout.txt");
-            else
-                std::cout << "Failed to get turnout file name. Defaul is turnout.txt" << std::endl;
-            ret = "turnout.txt";
-        }
-        return ret;
-    }
-
-    bool nodeConfigurator::setCanDevice(string val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_CANDEVICE) == config.end())
-            return false;
-        config[TAG_CANDEVICE] = val;
-        return true;
-    }
-    string nodeConfigurator::getCanDevice()
-    {
-        string ret;
-        ret = getStringConfig(TAG_CANDEVICE);
-        if (ret.empty())
-        {
-            if (logger != nullptr)
-                logger->error("Failed to get the can device. Default is can0");
-            else
-                std::cout << "Failed to get the can device. Default is can0" << std::endl;
-            ret = "can0";
-        }
-        return ret;
-    }
-
-    int nodeConfigurator::getApChannel()
-    {
-        int ret;
-        ret = getIntConfig(TAG_APCHANNEL);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_APCHANNEL);
-            if (r.size() > 0)
+            // try to convert
+            try
             {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
+                ret = atoi(r.c_str());
             }
-            else
+            catch (...)
             {
                 if (logger != nullptr)
-                    logger->error("Failed to get the ap_channel. Default is 6");
+                    logger->error("Failed to convert %s to int", r.c_str());
                 else
-                    std::cout << "Failed to get the ap_channel. Default is 6" << std::endl;
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
             }
-            ret = 6;
         }
-        return ret;
-    }
-    bool nodeConfigurator::setApChannel(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_APCHANNEL) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_APCHANNEL] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getStartEventID()
-    {
-        int ret;
-        ret = getIntConfig(TAG_START_EVENT);
-        if (ret == INTERROR)
+        else
         {
-            string r = getStringConfig(TAG_START_EVENT);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
+            if (logger != nullptr)
+                logger->error("Failed to get the ap_channel. Default is 6");
             else
+                std::cout << "Failed to get the ap_channel. Default is 6" << std::endl;
+        }
+        ret = 6;
+    }
+    return ret;
+}
+bool nodeConfigurator::setApChannel(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_APCHANNEL) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_APCHANNEL] = ss.str();
+    return true;
+}
+
+int nodeConfigurator::getStartEventID()
+{
+    int ret;
+    ret = getIntConfig(TAG_START_EVENT);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_START_EVENT);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
             {
                 if (logger != nullptr)
-                    logger->error("Failed to get the start event id. Default is 1");
+                    logger->error("Failed to convert %s to int", r.c_str());
                 else
-                    std::cout << "Failed to get the start event id. Default is 1" << std::endl;
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
             }
-            ret = 1;
         }
-        return ret;
-    }
-
-    bool nodeConfigurator::setStartEventID(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_START_EVENT) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_START_EVENT] = ss.str();
-        return true;
-    }
-
-    string nodeConfigurator::getConfigFile()
-    {
-        return configFile;
-    }
-    void nodeConfigurator::setConfigFile(string val)
-    {
-        configFile = val;
-    }
-
-    int nodeConfigurator::getPB()
-    {
-        int ret;
-        ret = getIntConfig(TAG_BP);
-        if (ret == INTERROR)
+        else
         {
-            string r = getStringConfig(TAG_BP);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                    ret = 17;
-                }
-            }
+            if (logger != nullptr)
+                logger->error("Failed to get the start event id. Default is 1");
             else
+                std::cout << "Failed to get the start event id. Default is 1" << std::endl;
+        }
+        ret = 1;
+    }
+    return ret;
+}
+
+bool nodeConfigurator::setStartEventID(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_START_EVENT) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_START_EVENT] = ss.str();
+    return true;
+}
+
+string nodeConfigurator::getConfigFile()
+{
+    return configFile;
+}
+void nodeConfigurator::setConfigFile(string val)
+{
+    configFile = val;
+}
+
+int nodeConfigurator::getPB()
+{
+    int ret;
+    ret = getIntConfig(TAG_BP);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_BP);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
             {
                 if (logger != nullptr)
-                    logger->error("Failed to get the button_pin. Default is 17");
+                    logger->error("Failed to convert %s to int", r.c_str());
                 else
-                    std::cout << "Failed to get the button_pin. Default is 17" << std::endl;
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
                 ret = 17;
             }
         }
-        return ret;
-    }
-    bool nodeConfigurator::setPB(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_BP) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_BP] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getGreenLed()
-    {
-        int ret;
-        ret = getIntConfig(TAG_GL);
-        if (ret == INTERROR)
+        else
         {
-            string r = getStringConfig(TAG_GL);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                    ret = 24;
-                }
-            }
+            if (logger != nullptr)
+                logger->error("Failed to get the button_pin. Default is 17");
             else
+                std::cout << "Failed to get the button_pin. Default is 17" << std::endl;
+            ret = 17;
+        }
+    }
+    return ret;
+}
+bool nodeConfigurator::setPB(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_BP) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_BP] = ss.str();
+    return true;
+}
+
+int nodeConfigurator::getGreenLed()
+{
+    int ret;
+    ret = getIntConfig(TAG_GL);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_GL);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
             {
                 if (logger != nullptr)
-                    logger->error("Failed to get the green_led_pin. Default is 24");
+                    logger->error("Failed to convert %s to int", r.c_str());
                 else
-                    std::cout << "Failed to get the green_led_pin. Default is 24" << std::endl;
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
                 ret = 24;
             }
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setGreenLed(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_GL) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_GL] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getYellowLed()
-    {
-        int ret;
-        ret = getIntConfig(TAG_YL);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_YL);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                    ret = 23;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get the yellow_led_pin. Default is 23");
-                else
-                    std::cout << "Failed to get the yellow_led_pin. Default is 23" << std::endl;
-                ret = 23;
-            }
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setYellowLed(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (config.find(TAG_YL) == config.end())
-            return false;
-        stringstream ss;
-        ss << val;
-        config[TAG_YL] = ss.str();
-        return true;
-    }
-
-    int nodeConfigurator::getShutdownCode()
-    {
-        int ret;
-        ret = getIntConfig(TAG_SHUTDOWN_CODE);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_SHUTDOWN_CODE);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Failed to convert " << r << " to int" << std::endl;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Failed to get the shutdown code. Default is -1");
-                else
-                    std::cout << "Failed to get the shutdown code. Default is -1" << std::endl;
-            }
-            ret = -1;
-        }
-        return ret;
-    }
-
-    /* 0 is SLIM mode 1 is FLIM
-     * default is SLIM
-     */
-
-    int nodeConfigurator::getNodeMode()
-    {
-        int ret;
-        ret = getIntConfig(TAG_NODE_MODE);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_NODE_MODE);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Node Mode. Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Node Mode. Failed to convert " << r << " to int. Default is 0 SLIM" << std::endl;
-                    ret = MTYP_SLIM;
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Node Mode.Failed to get the node mode. Default is 0 SLIM");
-                else
-                    std::cout << "Node Mode. Failed to get the node_mode. Default is 0 SLIM" << std::endl;
-                ret = MTYP_SLIM;
-            }
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setNodeMode(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        stringstream ss;
-        ss << val;
-        if (config.find(TAG_NODE_MODE) == config.end())
-        {
-            return setNewPair(TAG_NODE_MODE, ss.str(), false);
-        }
-        config[TAG_NODE_MODE] = ss.str();
-        return saveConfig();
-    }
-
-    int nodeConfigurator::getOrphanTimeout()
-    {
-        int ret;
-        ret = getIntConfig(TAG_ORPHAN_TIMEOUT);
-        if (ret == INTERROR)
-        {
-            string r = getStringConfig(TAG_ORPHAN_TIMEOUT);
-            if (r.size() > 0)
-            {
-                // try to convert
-                try
-                {
-                    ret = atoi(r.c_str());
-                }
-                catch (...)
-                {
-                    if (logger != nullptr)
-                        logger->error("Orphan timeout. Failed to convert %s to int", r.c_str());
-                    else
-                        std::cout << "Orphan timeout. Failed to convert " << r << " to int" << std::endl;
-                    ret = 30; // seconds
-                }
-            }
-            else
-            {
-                if (logger != nullptr)
-                    logger->error("Orphan timeout.Failed to get the orphan timeout. Default is 30 s");
-                else
-                    std::cout << "Orphan timeout. Failed to get the the orphan timeout. Default is 30 s" << std::endl;
-                ret = 30; // seconds
-            }
-        }
-        return ret;
-    }
-    bool nodeConfigurator::setOrphanTimeout(int val)
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        stringstream ss;
-        ss << val;
-        if (config.find(TAG_ORPHAN_TIMEOUT) == config.end())
-        {
-            return setNewPair(TAG_ORPHAN_TIMEOUT, ss.str(), false);
-        }
-        config[TAG_ORPHAN_TIMEOUT] = ss.str();
-        return saveConfig();
-    }
-
-    string nodeConfigurator::removeChar(string val, char c)
-    {
-        int i = val.find(c);
-        string s = val;
-        while (i > 0)
-        {
-            s.erase(i, 1);
-            i = s.find(c);
-        }
-        return s;
-    }
-
-    string nodeConfigurator::cleanString(string val)
-    {
-        string s;
-        s = removeChar(val, '"');
-        s = removeChar(s, ';');
-        s = removeChar(s, ' ');
-        return s;
-    }
-
-    std::pair<string, string> nodeConfigurator::getpair(string val)
-    {
-        std::pair<string, string> ret;
-        string key;
-        string value;
-        string s;
-
-        s = cleanString(val);
-        int i = val.find("=");
-        if (i > 0)
-        {
-            key = s.substr(0, i);
-            value = s.substr(i + 1, s.length());
-            ret = std::make_pair(key, value);
-            return ret;
-        }
-        return std::make_pair("0", "0");
-    }
-
-    bool nodeConfigurator::loadConfig()
-    {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        ifstream myfile;
-        string line;
-        std::pair<string, string> p;
-
-        myfile.open(configFile, std::ios::in);
-        if (myfile.is_open())
-        {
-            config.clear();
-            while (getline(myfile, line))
-            {
-                p = getpair(line);
-                if ((std::get<0>(p)) != "0")
-                    config.insert(p);
-            }
-            myfile.close();
-            return true;
         }
         else
         {
             if (logger != nullptr)
-                logger->error("Failed to open the config file");
+                logger->error("Failed to get the green_led_pin. Default is 24");
             else
-                std::cout << "Failed to open the config file" << std::endl;
-            return false;
+                std::cout << "Failed to get the green_led_pin. Default is 24" << std::endl;
+            ret = 24;
         }
     }
+    return ret;
+}
+bool nodeConfigurator::setGreenLed(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_GL) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_GL] = ss.str();
+    return true;
+}
 
-    string nodeConfigurator::getPairValue(string key)
+int nodeConfigurator::getYellowLed()
+{
+    int ret;
+    ret = getIntConfig(TAG_YL);
+    if (ret == INTERROR)
     {
-        configLock lock(&m_mutex_config); // the settings are read and written by several threads
-        if (!existConfigEntry(key))
-            return "";
-        stringstream ss;
-        ss << config[key];
-        return ss.str();
-    }
-
-    string nodeConfigurator::removeChar(string val, char c)
-    {
-        val.erase(std::remove(val.begin(), val.end(), c), val.end());
-        return val;
-    }
-
-    string nodeConfigurator::cleanString(string val)
-    {
-        string s;
-        s = removeChar(val, '"');
-        s = removeChar(s, ';');
-        s = removeChar(s, ' ');
-        return s;
-    }
-
-    std::pair<string, string> nodeConfigurator::getpair(string val)
-    {
-        std::pair<string, string> ret;
-        string key;
-        string value;
-        string s;
-
-        s = cleanString(val);
-        // find '=' in the cleaned line, which is the one split below
-        size_t i = s.find('=');
-        if (i != string::npos && i > 0)
+        string r = getStringConfig(TAG_YL);
+        if (r.size() > 0)
         {
-            key = s.substr(0, i);
-            value = s.substr(i + 1, s.length());
-            ret = std::make_pair(key, value);
-            return ret;
-        }
-        return std::make_pair("0", "0");
-    }
-
-    bool nodeConfigurator::loadConfig()
-    {
-        ifstream myfile;
-        string line;
-        std::pair<string, string> p;
-
-        myfile.open(configFile, std::ios::in);
-        if (myfile.is_open())
-        {
-            config.clear();
-            while (getline(myfile, line))
+            // try to convert
+            try
             {
-                p = getpair(line);
-                if ((std::get<0>(p)) != "0")
-                    config.insert(p);
+                ret = atoi(r.c_str());
             }
-            else ss = value;
-
-            if (!existConfigEntry(key))
+            catch (...)
             {
                 if (logger != nullptr)
-                    logger->debug("[nodeConfigurator] Adding new pair %s %s quoted %d", key.c_str(), ss.c_str(), quoted);
+                    logger->error("Failed to convert %s to int", r.c_str());
                 else
-                    std::cout << "[nodeConfigurator] Adding new pair " << key << " " << ss << " quoted " << quoted << std::endl;
-
-                std::pair<string, string> p;
-                p = std::make_pair(key, ss);
-                config.insert(p);
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+                ret = 23;
             }
-            else
-            {
-                if (logger != nullptr)
-                    logger->debug("[nodeConfigurator] Updating new pair %s %s quoted %d", key.c_str(), ss.c_str(), quoted);
-                else
-                    std::cout << "[nodeConfigurator] Updating new pair " << key << " " << ss << " quoted " << quoted << std::endl;
-                config[key] = ss;
-            }
-            return saveConfig();
         }
-
-        bool nodeConfigurator::existConfigEntry(string key)
+        else
         {
-            configLock lock(&m_mutex_config); // the settings are read and written by several threads
             if (logger != nullptr)
-                logger->debug("[nodeConfigurator] Checking config key %s", key.c_str());
+                logger->error("Failed to get the yellow_led_pin. Default is 23");
             else
-                std::cout << "[nodeConfigurator] Checking config key " << key << std::endl;
-
-            if (config.find(key) == config.end())
-                return false;
-            return true;
+                std::cout << "Failed to get the yellow_led_pin. Default is 23" << std::endl;
+            ret = 23;
         }
+    }
+    return ret;
+}
+bool nodeConfigurator::setYellowLed(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (config.find(TAG_YL) == config.end())
+        return false;
+    stringstream ss;
+    ss << val;
+    config[TAG_YL] = ss.str();
+    return true;
+}
+
+int nodeConfigurator::getShutdownCode()
+{
+    int ret;
+    ret = getIntConfig(TAG_SHUTDOWN_CODE);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_SHUTDOWN_CODE);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Failed to convert " << r << " to int" << std::endl;
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Failed to get the shutdown code. Default is -1");
+            else
+                std::cout << "Failed to get the shutdown code. Default is -1" << std::endl;
+        }
+        ret = -1;
+    }
+    return ret;
+}
+
+/* 0 is SLIM mode 1 is FLIM
+ * default is SLIM
+ */
+
+int nodeConfigurator::getNodeMode()
+{
+    int ret;
+    ret = getIntConfig(TAG_NODE_MODE);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_NODE_MODE);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Node Mode. Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Node Mode. Failed to convert " << r << " to int. Default is 0 SLIM" << std::endl;
+                ret = MTYP_SLIM;
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Node Mode.Failed to get the node mode. Default is 0 SLIM");
+            else
+                std::cout << "Node Mode. Failed to get the node_mode. Default is 0 SLIM" << std::endl;
+            ret = MTYP_SLIM;
+        }
+    }
+    return ret;
+}
+bool nodeConfigurator::setNodeMode(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    stringstream ss;
+    ss << val;
+    if (config.find(TAG_NODE_MODE) == config.end())
+    {
+        return setNewPair(TAG_NODE_MODE, ss.str(), false);
+    }
+    config[TAG_NODE_MODE] = ss.str();
+    return saveConfig();
+}
+
+int nodeConfigurator::getOrphanTimeout()
+{
+    int ret;
+    ret = getIntConfig(TAG_ORPHAN_TIMEOUT);
+    if (ret == INTERROR)
+    {
+        string r = getStringConfig(TAG_ORPHAN_TIMEOUT);
+        if (r.size() > 0)
+        {
+            // try to convert
+            try
+            {
+                ret = atoi(r.c_str());
+            }
+            catch (...)
+            {
+                if (logger != nullptr)
+                    logger->error("Orphan timeout. Failed to convert %s to int", r.c_str());
+                else
+                    std::cout << "Orphan timeout. Failed to convert " << r << " to int" << std::endl;
+                ret = 30; // seconds
+            }
+        }
+        else
+        {
+            if (logger != nullptr)
+                logger->error("Orphan timeout.Failed to get the orphan timeout. Default is 30 s");
+            else
+                std::cout << "Orphan timeout. Failed to get the the orphan timeout. Default is 30 s" << std::endl;
+            ret = 30; // seconds
+        }
+    }
+    return ret;
+}
+bool nodeConfigurator::setOrphanTimeout(int val)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    stringstream ss;
+    ss << val;
+    if (config.find(TAG_ORPHAN_TIMEOUT) == config.end())
+    {
+        return setNewPair(TAG_ORPHAN_TIMEOUT, ss.str(), false);
+    }
+    config[TAG_ORPHAN_TIMEOUT] = ss.str();
+    return saveConfig();
+}
+
+string nodeConfigurator::removeChar(string val, char c)
+{
+    int i = val.find(c);
+    string s = val;
+    while (i > 0)
+    {
+        s.erase(i, 1);
+        i = s.find(c);
+    }
+    return s;
+}
+
+string nodeConfigurator::cleanString(string val)
+{
+    string s;
+    s = removeChar(val, '"');
+    s = removeChar(s, ';');
+    s = removeChar(s, ' ');
+    return s;
+}
+
+std::pair<string, string> nodeConfigurator::getpair(string val)
+{
+    std::pair<string, string> ret;
+    string key;
+    string value;
+    string s;
+
+    s = cleanString(val);
+    int i = val.find("=");
+    if (i > 0)
+    {
+        key = s.substr(0, i);
+        value = s.substr(i + 1, s.length());
+        ret = std::make_pair(key, value);
+        return ret;
+    }
+    return std::make_pair("0", "0");
+}
+
+bool nodeConfigurator::loadConfig()
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    ifstream myfile;
+    string line;
+    std::pair<string, string> p;
+
+    myfile.open(configFile, std::ios::in);
+    if (myfile.is_open())
+    {
+        config.clear();
+        while (getline(myfile, line))
+        {
+            p = getpair(line);
+            if ((std::get<0>(p)) != "0")
+                config.insert(p);
+        }
+        myfile.close();
+        return true;
+    }
+    else
+    {
+        if (logger != nullptr)
+            logger->error("Failed to open the config file");
+        else
+            std::cout << "Failed to open the config file" << std::endl;
+        return false;
+    }
+}
+
+string nodeConfigurator::getPairValue(string key)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (!existConfigEntry(key))
+        return "";
+    stringstream ss;
+    ss << config[key];
+    return ss.str();
+}
+
+bool nodeConfigurator::setNewPair(string key, string value, bool quoted)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    string ss;
+    if (quoted)
+    {
+        ss = "\"" + value + "\"";
+    }
+    else
+        ss = value;
+
+    if (!existConfigEntry(key))
+    {
+        if (logger != nullptr)
+            logger->debug("[nodeConfigurator] Adding new pair %s %s quoted %d", key.c_str(), ss.c_str(), quoted);
+        else
+            std::cout << "[nodeConfigurator] Adding new pair " << key << " " << ss << " quoted " << quoted << std::endl;
+
+        std::pair<string, string> p;
+        p = std::make_pair(key, ss);
+        config.insert(p);
+    }
+    else
+    {
+        if (logger != nullptr)
+            logger->debug("[nodeConfigurator] Updating new pair %s %s quoted %d", key.c_str(), ss.c_str(), quoted);
+        else
+            std::cout << "[nodeConfigurator] Updating new pair " << key << " " << ss << " quoted " << quoted << std::endl;
+        config[key] = ss;
+    }
+    return saveConfig();
+}
+
+bool nodeConfigurator::existConfigEntry(string key)
+{
+    configLock lock(&m_mutex_config); // the settings are read and written by several threads
+    if (logger != nullptr)
+        logger->debug("[nodeConfigurator] Checking config key %s", key.c_str());
+    else
+        std::cout << "[nodeConfigurator] Checking config key " << key << std::endl;
+
+    if (config.find(key) == config.end())
+        return false;
+    return true;
+}
