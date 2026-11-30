@@ -1,5 +1,11 @@
 #
 
+canpi-server (1.1.4) bookworm; urgency=low
+
+- PR 12 to 16 actioned
+
+-- Mark Thornber <mark.thornber@gmail.com> Mon, 30 Noc 2026 12:31:00 +0000
+
 canpi-server (1.1.3) bookworm; urgency=low
 
 - Issue 10 resolved
