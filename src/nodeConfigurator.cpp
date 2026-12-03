@@ -1,3 +1,7 @@
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "nodeConfigurator.hpp"
 
 namespace
@@ -18,10 +22,6 @@ namespace
         pthread_mutex_t *mutex;
     };
 }
-#include <fcntl.h>
-#include <limits.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 using std::ifstream;
 using std::ofstream;
@@ -46,7 +46,8 @@ nodeConfigurator::nodeConfigurator(string file, log4cpp::Category *logger)
 
 nodeConfigurator::~nodeConfigurator()
 {
-    // dtor
+    //dtor
+    pthread_mutex_destroy(&m_mutex_config);
 }
 
 void nodeConfigurator::setNotQuotedConfigKeys()
@@ -1786,16 +1787,9 @@ bool nodeConfigurator::setOrphanTimeout(int val)
     return saveConfig();
 }
 
-string nodeConfigurator::removeChar(string val, char c)
-{
-    int i = val.find(c);
-    string s = val;
-    while (i > 0)
-    {
-        s.erase(i, 1);
-        i = s.find(c);
-    }
-    return s;
+string nodeConfigurator::removeChar(string val,char c){
+   val.erase(std::remove(val.begin(), val.end(), c), val.end());
+   return val;
 }
 
 string nodeConfigurator::cleanString(string val)
@@ -1815,10 +1809,10 @@ std::pair<string, string> nodeConfigurator::getpair(string val)
     string s;
 
     s = cleanString(val);
-    int i = val.find("=");
-    if (i > 0)
-    {
-        key = s.substr(0, i);
+   // find '=' in the cleaned line, which is the one split below
+   size_t i = s.find('=');
+   if (i != string::npos && i > 0){
+      key = s.substr(0,i);
         value = s.substr(i + 1, s.length());
         ret = std::make_pair(key, value);
         return ret;

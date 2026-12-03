@@ -1,5 +1,11 @@
 #
 
+canpi-server (2.1.0) trixie; urgency=low
+
+- Release of thread improvement work
+
+-- Mark Thornber <mark.thornber@gmail.com> Thu, 03 Dec 2026 13:40:15 +0000
+
 canpi-server (2.0.2) trixie; urgency=low
 
 - PR 12 to 16 actioned

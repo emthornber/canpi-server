@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.23)
 
 project(
     CanpiServer
-    VERSION 2.0.2
+    VERSION 2.1.0
     DESCRIPTION "CANPiCAP/CANPiZero Interface"
     LANGUAGES CXX
 )
