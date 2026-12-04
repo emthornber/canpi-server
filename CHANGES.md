@@ -1,10 +1,16 @@
 #
 
+canpi-server (1.2.0) bookworm; urgency=low
+
+- Release of thread improvement work
+
+-- Mark Thornber <mark.thornber@gmail.com> Fri, 04 Dec 2026 08:43:00 +0000
+
 canpi-server (1.1.4) bookworm; urgency=low
 
 - PR 12 to 16 actioned
 
--- Mark Thornber <mark.thornber@gmail.com> Mon, 30 Noc 2026 12:31:00 +0000
+-- Mark Thornber <mark.thornber@gmail.com> Mon, 30 Nov 2026 12:31:00 +0000
 
 canpi-server (1.1.3) bookworm; urgency=low
 
